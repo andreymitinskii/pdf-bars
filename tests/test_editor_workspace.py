@@ -190,6 +190,9 @@ def test_native_canvas_copy_paste_events_copy_edited_region(app, tmp_path, monke
     app.editor_canvas.focus_force()
     app.update()
     monkeypatch.setattr(gui, "new_clipboard_image_path", lambda: tmp_path / "native-copy.png")
+    # Minimal Xvfb runners may have neither xclip nor GTK. Do not wait for a
+    # human to dismiss the warning; the editor-local paste must still work.
+    monkeypatch.setattr(gui.messagebox, "showwarning", lambda *args, **kwargs: None)
     app.editor_text_edits = [TextEdit(0, (40, 40, 140, 70), "NEW", 14,
         replacement_source_rect=(40, 40, 140, 70), scan_blur=0.45, scan_effect=False)]
     app.editor_region_selection = (0, (30, 30, 160, 90))

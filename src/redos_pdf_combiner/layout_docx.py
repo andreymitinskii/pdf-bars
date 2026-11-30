@@ -3,7 +3,7 @@ from __future__ import annotations
 from .i18n import tr
 
 from bisect import bisect_right
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
@@ -16,7 +16,8 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
-from .ocr import IndexedWord, PageText
+from . import diagnostics
+from .ocr import IndexedWord, PageText, rotate_ocr_rect, rotate_scan_point
 
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
@@ -50,6 +51,7 @@ for prefix, namespace in (
 class DetectedTable:
     x_edges: Tuple[float, ...]
     y_edges: Tuple[float, ...]
+    skew: float = 0.0
 
     @property
     def rect(self) -> Tuple[float, float, float, float]:
@@ -90,6 +92,17 @@ class FlowParagraph:
     space_after: float = 3.0
 
 
+def orient_layout_pages(pages: Sequence[PageText]) -> List[PageText]:
+    """Use upright scan coordinates for both Word layout and auxiliary rasters."""
+    return [
+        replace(page, width=page.height, height=page.width,
+                words=tuple(replace(word, rect=rotate_ocr_rect(
+                    word.rect, page.width, page.height, page.scan_rotation)) for word in page.words))
+        if page.scan_rotation else page
+        for page in pages
+    ]
+
+
 def sanitize_layout_pages(pages: Sequence[PageText], language: str) -> List[PageText]:
     sanitized: List[PageText] = []
     russian_only = language.strip() == "rus"
@@ -127,7 +140,7 @@ def sanitize_layout_pages(pages: Sequence[PageText], language: str) -> List[Page
             ):
                 continue
             unique_words.append(word)
-        sanitized.append(PageText(page.page_index, page.width, page.height, tuple(unique_words), page.used_ocr))
+        sanitized.append(replace(page, words=tuple(unique_words)))
     return sanitized
 
 
@@ -166,14 +179,19 @@ def exclude_colored_ink_words(
     filtered: List[PageText] = []
     with fitz.open(str(source)) as document:
         for text_page in pages:
-            page = document[text_page.page_index]
-            pixmap = page.get_pixmap(matrix=fitz.Matrix(scale, scale), colorspace=fitz.csRGB, alpha=False)
-            image = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
-            words = tuple(word for word in text_page.words if not _contains_colored_ink(image, word.rect, scale))
-            image.close()
-            filtered.append(
-                PageText(text_page.page_index, text_page.width, text_page.height, words, text_page.used_ocr)
-            )
+            if not text_page.used_ocr or not text_page.words:
+                filtered.append(text_page)
+                continue
+            pixmap = _layout_pixmap(document[text_page.page_index], text_page, scale)
+            with Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples) as image:
+                words = tuple(word for word in text_page.words if not _contains_colored_ink(image, word.rect, scale))
+            removed = len(text_page.words) - len(words)
+            # A tinted or damaged scan can color most of the printed strokes.
+            # Losing a substantial part of a text page is worse than retaining a stamp.
+            if len(text_page.words) >= 8 and removed * 4 >= len(text_page.words):
+                diagnostics.note(colored_ink_filter_preserved_page=True)
+                words = text_page.words
+            filtered.append(replace(text_page, words=words))
     return filtered
 
 
@@ -187,16 +205,18 @@ def _contains_colored_ink(image: Image.Image, rect: Tuple[float, float, float, f
         return False
     x0, y0 = math.floor(bounded[0]), math.floor(bounded[1])
     x1, y1 = math.ceil(bounded[2]), math.ceil(bounded[3])
-    crop = image.crop((x0, y0, x1, y1))
     colored = 0
     dark = 0
-    for red, green, blue in crop.getdata():
-        if min(red, green, blue) < 190:
-            dark += 1
-            if max(red, green, blue) - min(red, green, blue) >= 45:
-                colored += 1
-    crop.close()
-    return dark >= 6 and colored >= max(3, int(dark * 0.08))
+    with image.crop((x0, y0, x1, y1)) as crop:
+        for red, green, blue in crop.getdata():
+            low, high = min(red, green, blue), max(red, green, blue)
+            if low < 170:
+                dark += 1
+                spread = high - low
+                if spread >= 55 and spread * 3 >= high:
+                    colored += 1
+    # Colored JPEG fringes on black letters are not colored ink.
+    return colored >= 6 and colored * 5 >= dark * 3
 
 
 def _bounded_rect(rect, width, height):
@@ -206,6 +226,15 @@ def _bounded_rect(rect, width, height):
     x0, y0 = max(0.0, rect[0]), max(0.0, rect[1])
     x1, y1 = min(width, rect[2]), min(height, rect[3])
     return (x0, y0, x1, y1) if x1 > x0 and y1 > y0 else None
+
+
+def _layout_pixmap(page, text_page, scale, *, grayscale=False):
+    import fitz
+
+    if text_page.scan_rotation:
+        page.set_rotation((page.rotation + text_page.scan_rotation) % 360)
+    colorspace = fitz.csGRAY if grayscale else fitz.csRGB
+    return page.get_pixmap(matrix=fitz.Matrix(scale, scale), colorspace=colorspace, alpha=False)
 
 
 def render_table_detection_images(
@@ -222,12 +251,8 @@ def render_table_detection_images(
         if document.page_count != len(pages):
             raise ValueError(tr("Количество распознанных страниц не совпадает с PDF"))
         for page, text_page in zip(document, pages):
-            pixmap = page.get_pixmap(matrix=fitz.Matrix(scale, scale), colorspace=fitz.csRGB, alpha=False)
-            image = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
-            stream = BytesIO()
-            image.save(stream, "JPEG", quality=88, optimize=True, dpi=(dpi, dpi))
-            image.close()
-            output.append(stream.getvalue())
+            pixmap = _layout_pixmap(page, text_page, scale, grayscale=True)
+            output.append(pixmap.tobytes("png"))
     return output
 
 
@@ -246,7 +271,7 @@ def render_clean_page_backgrounds(
         if document.page_count != len(pages):
             raise ValueError(tr("Количество распознанных страниц не совпадает с PDF"))
         for page, text_page in zip(document, pages):
-            pixmap = page.get_pixmap(matrix=fitz.Matrix(scale, scale), colorspace=fitz.csRGB, alpha=False)
+            pixmap = _layout_pixmap(page, text_page, scale)
             image = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
             _erase_recognized_words(image, text_page.words, scale)
             stream = BytesIO()
@@ -288,8 +313,7 @@ def write_layout_docx(
             clean_background = _remove_table_regions(background, page, tables)
             page_images[page_number - 1] = clean_background
             _append_background(body, page, f"rIdImage{page_number}", page_number)
-        table_rects = tuple(table.rect for table in tables)
-        lines = _page_lines(page, excluded_rects=table_rects, positioned=preserve_graphics)
+        lines = _page_lines(page, excluded_tables=tables, positioned=preserve_graphics)
         if preserve_graphics:
             for table in tables:
                 _append_positioned_table(body, page, table, positioned=True)
@@ -389,19 +413,43 @@ def _remove_table_regions(
     draw = ImageDraw.Draw(image)
     for table in tables:
         x0, y0, x1, y1 = table.rect
-        draw.rectangle(
-            (
-                max(0, int(x0 * scale_x) - 2),
-                max(0, int(y0 * scale_y) - 2),
-                min(image.width, int(x1 * scale_x) + 2),
-                min(image.height, int(y1 * scale_y) + 2),
-            ),
-            fill="white",
-        )
+        x0, x1 = x0 - 2 / scale_x, x1 + 2 / scale_x
+        y0, y1 = y0 - 2 / scale_y, y1 + 2 / scale_y
+        corners = [rotate_scan_point(x, y, page.width, page.height, -table.skew)
+                   for x, y in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))]
+        draw.polygon([(x * scale_x, y * scale_y) for x, y in corners], fill="white")
     stream = BytesIO()
     image.save(stream, "JPEG", quality=92, optimize=True)
     image.close()
     return stream.getvalue()
+
+
+_GRID_INK_THRESHOLD = 220
+
+
+def _grid_skew(gray: Image.Image) -> float:
+    """Favor long straight rules over text when estimating a small scan tilt."""
+    with gray.copy() as preview:
+        preview.thumbnail((900, 900), Image.Resampling.BILINEAR)
+        width, height = preview.size
+        ink = preview.point(lambda value: 0 if value < _GRID_INK_THRESHOLD else 255)
+    minimum = width * 0.40
+
+    def score(image):
+        pixels = image.tobytes()
+        return sum(max(0.0, pixels[y:y + width].count(0) - minimum) ** 2
+                   for y in range(width * round(height * 0.02), width * round(height * 0.98), width))
+
+    with ink:
+        baseline = best_score = score(ink)
+        angle = 0.0
+        for step in (1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6):
+            candidate = step / 4
+            with ink.rotate(candidate, resample=Image.Resampling.NEAREST, fillcolor=255) as rotated:
+                strength = score(rotated)
+            if strength > best_score:
+                angle, best_score = candidate, strength
+    return angle if best_score >= max(baseline * 1.15, (width * 0.25) ** 2) else 0.0
 
 
 def detect_layout_tables(page: PageText, background: bytes) -> List[DetectedTable]:
@@ -413,8 +461,16 @@ def detect_layout_tables(page: PageText, background: bytes) -> List[DetectedTabl
         return []
     width, height = gray.size
     if width < 120 or height < 120:
+        gray.close()
         return []
-    binary = gray.point(lambda value: 0 if value < 190 else 255)
+    skew = _grid_skew(gray) if page.used_ocr else 0.0
+    if skew:
+        corrected = gray.rotate(skew, resample=Image.Resampling.BICUBIC, fillcolor=255)
+        gray.close()
+        gray = corrected
+    # Include faint scan rules; a ruled row still requires connected vertical edges.
+    threshold = _GRID_INK_THRESHOLD + (6 if skew else 0)
+    binary = gray.point(lambda value: 0 if value < threshold else 255)
     horizontal_mask = binary.copy()
     vertical_mask = binary.copy()
     for offset in range(-6, 7):
@@ -425,6 +481,7 @@ def detect_layout_tables(page: PageText, background: bytes) -> List[DetectedTabl
     columns = vertical_mask.transpose(Image.Transpose.TRANSPOSE).tobytes()
     raw_columns = binary.transpose(Image.Transpose.TRANSPOSE).tobytes()
     gap = max(2, round(width / max(page.width, 1) * 1.2))
+    junction_gap = max(4, gap) if skew else gap
     holes = re.compile(b"\\xff{1," + str(gap).encode("ascii") + b"}(?=\\x00)")
     runs = re.compile(b"\\x00+")
 
@@ -437,12 +494,14 @@ def detect_layout_tables(page: PageText, background: bytes) -> List[DetectedTabl
     for y in range(height):
         for left, right in segments(pixels[y * width:(y + 1) * width], width * 0.25):
             horizontal.append((y, left, right))
-    rules = [
-        (round(median(item[0] for item in group)),
-         round(median(item[1] for item in group)),
-         round(median(item[2] for item in group)))
-        for group in _group_horizontal_lines(horizontal)
-    ]
+    rules = []
+    for group in _group_horizontal_lines(horizontal):
+        longest = max(right - left for _y, left, right in group)
+        spans = [(left, right) for _y, left, right in group if right - left >= longest * 0.9]
+        rules.append((round(median(item[0] for item in group)),
+                      round(median(left for left, _right in spans)),
+                      round(median(right for _left, right in spans))))
+    scanned_rules = {rule[0] for rule in rules}
     # Continuations can start/end halfway through a row at the page boundary.
     vertical = []
     for x in range(width):
@@ -461,10 +520,11 @@ def detect_layout_tables(page: PageText, background: bytes) -> List[DetectedTabl
     connected_rules = []
     for y, left, right in rules:
         crossing = [x for x, spans in vertical_by_x.items()
-                    if any(top-gap <= y <= bottom+gap for top,bottom in spans)]
-        if len(_group_line_centres(crossing)) < 3:
+                    if left - gap * 3 <= x <= right + gap * 3
+                    and any(top-junction_gap <= y <= bottom+junction_gap for top,bottom in spans)]
+        if len(_group_line_centres(crossing)) < (2 if y in scanned_rules else 3):
             continue
-        if left > min(crossing) + gap * 3 or right < max(crossing) - gap * 3:
+        if abs(left - min(crossing)) > gap * 3 or abs(right - max(crossing)) > gap * 3:
             continue
         connected_rules.append((y,left,right))
     rules = connected_rules
@@ -479,7 +539,7 @@ def detect_layout_tables(page: PageText, background: bytes) -> List[DetectedTabl
             continue
         candidates = []
         for x in range(max(0, left - gap), min(width, right + gap + 1)):
-            if not any(a <= top + gap and b >= bottom - gap for a,b in vertical_by_x.get(x, ())):
+            if not any(a <= top + junction_gap and b >= bottom - junction_gap for a,b in vertical_by_x.get(x, ())):
                 continue
             values = columns[x * height + top:x * height + bottom + 1]
             if bottom - top < height * 0.12:
@@ -496,7 +556,7 @@ def detect_layout_tables(page: PageText, background: bytes) -> List[DetectedTabl
         edges = [x for x in edges if not any(
             0 < abs(x-other) * scale_x < 12 and strengths[x] < strengths[other] * 0.3
             for other in edges)]
-        if len(edges) < 3:
+        if len(edges) < 2 or (len(edges) == 2 and not {top, bottom} <= scanned_rules):
             continue
         x_edges = tuple(x * scale_x for x in edges)
         y_edges = (top * scale_y, bottom * scale_y)
@@ -504,14 +564,15 @@ def detect_layout_tables(page: PageText, background: bytes) -> List[DetectedTabl
             abs(a-b) < 3 for a,b in zip(tables[-1].x_edges, x_edges)
         ):
             previous = tables[-1]
-            tables[-1] = DetectedTable(previous.x_edges, (*previous.y_edges, y_edges[1]))
+            tables[-1] = DetectedTable(previous.x_edges, (*previous.y_edges, y_edges[1]), skew)
         else:
-            tables.append(DetectedTable(x_edges, y_edges))
+            tables.append(DetectedTable(x_edges, y_edges, skew))
     gray.close()
     binary.close()
     horizontal_mask.close()
     vertical_mask.close()
-    return tables
+    # A single outlined field is not enough evidence for a one-column table.
+    return [table for table in tables if len(table.x_edges) > 2 or len(table.y_edges) > 2]
 
 
 
@@ -792,6 +853,7 @@ def _append_positioned_table(
     for word in page.words:
         center_x = (word.rect[0] + word.rect[2]) / 2.0
         center_y = (word.rect[1] + word.rect[3]) / 2.0
+        center_x, center_y = rotate_scan_point(center_x, center_y, page.width, page.height, table.skew)
         if not _point_in_rect(center_x, center_y, table.rect):
             continue
         column = min(columns - 1, max(0, bisect_right(table.x_edges, center_x) - 1))
@@ -934,14 +996,15 @@ def _point_in_rect(x: float, y: float, rect: Tuple[float, float, float, float]) 
 def _page_lines(
     page: PageText,
     *,
-    excluded_rects: Sequence[Tuple[float, float, float, float]] = (),
+    excluded_tables: Sequence[DetectedTable] = (),
     positioned: bool = True,
 ) -> list[PositionedLine]:
     candidates: list[IndexedWord] = []
     for word in page.words:
         center_x = (word.rect[0] + word.rect[2]) / 2.0
         center_y = (word.rect[1] + word.rect[3]) / 2.0
-        if any(_point_in_rect(center_x, center_y, rect) for rect in excluded_rects):
+        if any(_point_in_rect(*rotate_scan_point(center_x, center_y, page.width, page.height, table.skew), table.rect)
+               for table in excluded_tables):
             continue
         candidates.append(word)
     grouped = _geometric_line_groups(candidates)

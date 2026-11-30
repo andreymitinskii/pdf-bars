@@ -1,7 +1,7 @@
 # Release Lines
 
 This repository and checkout contain the public `release/1.7` line only.
-Application version: 1.7.2. RPM package: `pdf-bars`. Configuration, the
+Application version: 1.7.3. RPM package: `pdf-bars`. Configuration, the
 signature library and cache use `pdf-bars-public` on Linux and `PDFBarsPublic`
 on Windows.
 

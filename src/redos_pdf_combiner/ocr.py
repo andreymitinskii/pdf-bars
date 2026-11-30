@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from .i18n import tr
 
+import math
 import re
 import os
 import threading
@@ -9,8 +10,8 @@ import multiprocessing
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
-from io import BytesIO
 from pathlib import Path
+from statistics import pvariance
 from typing import Callable, Iterable, List, Sequence, Tuple
 
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
@@ -43,6 +44,7 @@ class PageText:
     height: float
     words: Tuple[IndexedWord, ...]
     used_ocr: bool = False
+    scan_rotation: int = 0
 
 
 @dataclass(frozen=True)
@@ -215,21 +217,113 @@ def _ocr_source_page(
         diagnostics.note(width_points=page.rect.width, height_points=page.rect.height,
                          rotation=page.rotation, dpi=dpi, language=language, quality=quality,
                          image_count=len(page.get_images()))
+        displayed_width, displayed_height = page.rect.width, page.rect.height
+        correction = _detect_scan_rotation(page, language=language, tessdata=tessdata) if page.get_images() else 0
+        if correction:
+            page.set_rotation((page.rotation + correction) % 360)
+        diagnostics.note(scan_rotation=correction)
         raw_words = _ocr_page_words(
             page,
             language=language,
             dpi=max(150, min(400, int(dpi))),
             tessdata=tessdata,
             enhance=enhance,
-            quality=quality,
+            quality="best" if correction and quality == "adaptive" else quality,
         )
+        if correction:
+            raw_words = [
+                (*rotate_ocr_rect(word[:4], page.rect.width, page.rect.height, -correction), *word[4:])
+                for word in raw_words
+            ]
         return PageText(
             page_index,
-            float(page.rect.width),
-            float(page.rect.height),
+            float(displayed_width),
+            float(displayed_height),
             tuple(_indexed_words(raw_words)),
             True,
+            correction,
         )
+
+
+def rotate_ocr_rect(rect: RectTuple, width: float, height: float, clockwise: int) -> RectTuple:
+    x0, y0, x1, y1 = rect
+    if clockwise % 360 == 90:
+        return height - y1, x0, height - y0, x1
+    if clockwise % 360 == 270:
+        return y0, width - x1, y1, width - x0
+    return rect
+
+
+def rotate_scan_point(x: float, y: float, width: float, height: float, angle: float) -> Tuple[float, float]:
+    """Rotate around the raster center in the same direction as Pillow."""
+    if not angle:
+        return x, y
+    cx, cy = width / 2, height / 2
+    cosine, sine = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+    return cx + (x - cx) * cosine + (y - cy) * sine, cy - (x - cx) * sine + (y - cy) * cosine
+
+
+def _map_deskewed_words(words, rect, angle):
+    if abs(angle) < 0.35:
+        return words
+    mapped = []
+    for x0, y0, x1, y1, *rest in words:
+        corners = [rotate_scan_point(x, y, rect.width, rect.height, -angle)
+                   for x in (x0, x1) for y in (y0, y1)]
+        xs, ys = zip(*corners)
+        mapped.append((min(xs), min(ys), max(xs), max(ys), *rest))
+    return mapped
+
+
+_ORIENTATION_WORDS = {
+    "rus": frozenset(("для или при после перед если что как чем это нет без под между над про "
+                      "согласно года дату данные на по не от из до которых того его она были "
+                      "есть том так где либо").split()),
+    "eng": frozenset("the this that and for from with before after about have has their were not are you your".split()),
+}
+
+
+def _orientation_evidence(words, language):
+    known = set().union(*(_ORIENTATION_WORDS.get(code.strip(), ()) for code in language.split("+")))
+    tokens = [str(word[4]).casefold().strip(".,-:;()[]") for word in words]
+    matches = [token for token in tokens if token in known]
+    return len(matches) + len(set(matches))
+
+
+def _detect_scan_rotation(page, *, language: str, tessdata: Path) -> int:
+    """Look for vertical text bands, then disambiguate the two quarter turns."""
+    import fitz
+
+    scale = min(1.25, 950 / max(page.rect.width, page.rect.height))
+    pixmap = page.get_pixmap(matrix=fitz.Matrix(scale, scale), colorspace=fitz.csGRAY, alpha=False)
+    with Image.frombytes("L", (pixmap.width, pixmap.height), pixmap.samples) as gray:
+        with suppress_table_lines(gray) as clean, clean.point(lambda v: int(v < 180)) as ink:
+            pixels = ink.tobytes()
+            width, height = ink.size
+    if pixels.count(1) < 300:
+        return 0
+    horizontal = pvariance(pixels[i:i + width].count(1) / width for i in range(0, len(pixels), width))
+    vertical = pvariance(pixels[i::width].count(1) / height for i in range(width))
+    if vertical < max(horizontal * 1.7, 0.00015):
+        return 0
+
+    original = page.rotation
+    scores = []
+    try:
+        if vertical < horizontal * 3:
+            upright = _locked_page_ocr_words(page, language=language, dpi=105, tessdata=tessdata)
+            scores.append((_orientation_evidence(upright, language), 0))
+        for correction in (90, 270):
+            page.set_rotation((original + correction) % 360)
+            words = _locked_page_ocr_words(page, language=language, dpi=105, tessdata=tessdata)
+            scores.append((_orientation_evidence(words, language), correction))
+    except Exception as exc:
+        diagnostics.note(orientation_probe_error=type(exc).__name__)
+        return 0
+    finally:
+        page.set_rotation(original)
+    (best, rotation), (other, _) = sorted(scores, reverse=True)[:2]
+    return rotation if best >= 4 and best >= other + 3 else 0
 
 
 def recognize_word_region(
@@ -423,36 +517,22 @@ def _ocr_page_words(page, *, language: str, dpi: int, tessdata: Path, enhance: b
             diagnostics.note(selected_variant="direct", prepared=False)
             return _locked_page_ocr_words(page, language=language, dpi=dpi, tessdata=tessdata,
                                           rendered_pixmap=pixmap)
+        adaptive_candidate = quality == "adaptive" and abs(angle) <= 1.5 and not _has_ocr_rules(gray, threshold=220)
         gray.close()
         prepared, _angle = enhance_ocr_image(source_image, angle=angle)
-        stream = BytesIO()
-        prepared.save(stream, "PNG", compress_level=1)
         source_image.close()
-        prepared.close()
-        with fitz.open() as ocr_document:
-            # A PNG without density metadata defaults to 96 DPI. Converting
-            # it directly to PDF and rendering at 350 DPI multiplies pixels
-            # by ~13. Keep the physical size of the source page instead.
-            ocr_page = ocr_document.new_page(width=page.rect.width, height=page.rect.height)
-            ocr_page.insert_image(ocr_page.rect, stream=stream.getvalue())
-            words = _locked_page_ocr_words(
-                ocr_page,
-                language=language,
-                dpi=dpi,
-                tessdata=tessdata,
-            )
-            scale_x = float(page.rect.width) / max(1.0, float(ocr_page.rect.width))
-            scale_y = float(page.rect.height) / max(1.0, float(ocr_page.rect.height))
-            prepared_words = [
-                (
-                    float(word[0]) * scale_x,
-                    float(word[1]) * scale_y,
-                    float(word[2]) * scale_x,
-                    float(word[3]) * scale_y,
-                    *word[4:],
-                )
-                for word in words
-            ]
+        with prepared:
+            with prepared.convert("RGB") as rgb:
+                prepared_pixmap = fitz.Pixmap(fitz.csRGB, rgb.width, rgb.height, rgb.tobytes(), False)
+            prepared_pixmap.set_dpi(pixmap.xres, pixmap.yres)
+            prepared_words = _locked_page_ocr_words(page, language=language, dpi=dpi,
+                                                   tessdata=tessdata, rendered_pixmap=prepared_pixmap)
+            single_pass = adaptive_candidate and _prepared_text_covers_ink(prepared, page.rect, prepared_words, language)
+        prepared_words = _map_deskewed_words(prepared_words, page.rect, _angle)
+        if single_pass:
+            diagnostics.note(selected_variant="prepared", prepared=True, adaptive_single_pass=True)
+            return prepared_words
+        del prepared_pixmap
         prepared_quality = _ocr_words_quality(prepared_words, language)
         # Fast OCR powers search and the editor-wide "Распознать текст"
         # command. A second full Tesseract pass almost doubles the wait on a
@@ -493,20 +573,23 @@ def _ocr_page_words(page, *, language: str, dpi: int, tessdata: Path, enhance: b
 
 
 def _locked_page_ocr_words(page, *, language: str, dpi: int, tessdata: Path, rendered_pixmap=None) -> list[tuple]:
-    if page.rotation:
+    if rendered_pixmap is not None or page.rotation:
         import fitz
 
-        # The embedded OCR text-page bridge can lose words on rotated pages.
-        # Give it an upright raster with the same displayed dimensions.
         pixmap = rendered_pixmap
         if pixmap is None:
             with diagnostics.stage("render"):
                 pixmap = page.get_pixmap(matrix=fitz.Matrix(dpi / 72.0, dpi / 72.0),
                                         colorspace=fitz.csRGB, alpha=False)
-        with fitz.open() as normalized:
-            upright = normalized.new_page(width=page.rect.width, height=page.rect.height)
-            upright.insert_image(upright.rect, pixmap=pixmap)
-            return _locked_page_ocr_words(upright, language=language, dpi=dpi, tessdata=tessdata)
+        # Avoid re-rasterizing the page in get_textpage_ocr. This raster is
+        # already upright, including when the source has PDF rotation metadata.
+        with diagnostics.stage("ocr_engine"):
+            data = ocr_pixmap_to_pdf(pixmap, language=language, tessdata=tessdata, compress=False)
+        with fitz.open(stream=data, filetype="pdf") as recognized:
+            result = recognized[0]
+            sx, sy = page.rect.width / result.rect.width, page.rect.height / result.rect.height
+            return [(x0 * sx, y0 * sy, x1 * sx, y1 * sy, *rest)
+                    for x0, y0, x1, y1, *rest in result.get_text("words")]
     with _OCR_ENGINE_LOCK, diagnostics.stage("ocr_engine"):
         try:
             text_page = page.get_textpage_ocr(
@@ -639,8 +722,10 @@ def _supplement_ocr_words(primary: Sequence[tuple], secondary: Sequence[tuple], 
 
 def _needs_ocr_preparation(image: Image.Image, angle: float) -> bool:
     """Avoid damaging clean scans while still correcting skewed or ruled pages."""
-    if abs(angle) >= 0.35:
-        return True
+    return abs(angle) >= 0.35 or _has_ocr_rules(image)
+
+
+def _has_ocr_rules(image: Image.Image, *, threshold: int = 165) -> bool:
     sample = ImageOps.grayscale(image)
     if max(sample.size) > 1400:
         scale = 1400.0 / max(sample.size)
@@ -648,7 +733,7 @@ def _needs_ocr_preparation(image: Image.Image, angle: float) -> bool:
             (max(1, int(sample.width * scale)), max(1, int(sample.height * scale))),
             Image.Resampling.BILINEAR,
         )
-    ink = sample.point(lambda value: 255 if value < 165 else 0)
+    ink = sample.point(lambda value: 255 if value < threshold else 0)
     pixels = ink.tobytes()
     width, height = ink.size
     horizontal_rows = [
@@ -664,6 +749,39 @@ def _needs_ocr_preparation(image: Image.Image, angle: float) -> bool:
     sample.close()
     ink.close()
     return horizontal_rules >= 2 or vertical_rules >= 2
+
+
+def _prepared_text_covers_ink(image: Image.Image, rect, words: Sequence[tuple], language: str) -> bool:
+    """Keep the comparison pass unless dense, readable OCR covers the scan."""
+    if len(words) < 45 or _ocr_words_quality(words, language) < 0.94:
+        return False
+    with image.copy() as preview:
+        preview.thumbnail((960, 960), Image.Resampling.BILINEAR)
+        width, height = preview.size
+        with preview.point(lambda level: int(level < 155)) as ink:
+            pixels = ink.tobytes()
+    sx, sy = width / rect.width, height / rect.height
+    with Image.new("L", (width, height)) as coverage:
+        draw = ImageDraw.Draw(coverage)
+        for x0, y0, x1, y1, *_rest in words:
+            if x1 > x0 and y1 > y0:
+                draw.rectangle((x0 * sx - 2, y0 * sy - 2, x1 * sx + 2, y1 * sy + 2), fill=1)
+        mask = coverage.tobytes()
+    rows = [pixels[i:i + width].count(1) for i in range(0, len(pixels), width)]
+    bands = list(_contiguous_ranges([y for y, count in enumerate(rows) if count >= 5]))
+    if len(bands) < 6:
+        return False
+    total_ink = sum(rows)
+    if sum(1 for dark, covered in zip(pixels, mask) if dark and not covered) > total_ink * 0.05:
+        return False
+    for top, bottom in bands:
+        start, end = top * width, (bottom + 1) * width
+        visible_ink = sum(rows[top:bottom + 1])
+        if visible_ink >= 25 and sum(
+            1 for dark, covered in zip(pixels[start:end], mask[start:end]) if dark and not covered
+        ) > visible_ink * 0.12:
+            return False
+    return True
 
 
 def search_text_index(pages: Sequence[PageText], query: str) -> List[SearchHit]:

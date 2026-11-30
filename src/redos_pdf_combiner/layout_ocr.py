@@ -9,6 +9,7 @@ from . import __version__, diagnostics
 from .converters import available_output_path
 from .layout_docx import (
     exclude_colored_ink_words,
+    orient_layout_pages,
     render_clean_page_backgrounds,
     render_table_detection_images,
     sanitize_layout_pages,
@@ -51,6 +52,7 @@ def source_to_layout_ocr_docx(
             dpi=dpi,
             language=language,
             enhance=True,
+            quality="adaptive",
             progress=page_progress,
         )
     else:
@@ -59,7 +61,7 @@ def source_to_layout_ocr_docx(
         raise ValueError(tr("Документ не содержит страниц"))
 
     with diagnostics.stage("layout_sanitize"):
-        pages = sanitize_layout_pages(pages, language)
+        pages = sanitize_layout_pages(orient_layout_pages(pages), language)
     with diagnostics.stage("colored_ink_filter"):
         pages = exclude_colored_ink_words(source_path, pages)
     if progress and detect_tables:
@@ -133,6 +135,7 @@ def pdfs_to_layout_ocr_docx(
             dpi=dpi,
             language=language,
             enhance=True,
+            quality="adaptive",
             progress=page_progress,
         )
         source_to_layout_ocr_docx(

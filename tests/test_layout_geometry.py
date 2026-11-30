@@ -2,12 +2,32 @@ import math
 
 import fitz
 import pytest
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from redos_pdf_combiner.layout_docx import (
     _contains_colored_ink, exclude_colored_ink_words, sanitize_layout_pages,
 )
 from redos_pdf_combiner.ocr import IndexedWord, PageText
+
+
+def test_docx_layout_rotates_page_words_and_table_raster_together(tmp_path):
+    from io import BytesIO
+    from redos_pdf_combiner.layout_docx import orient_layout_pages, render_table_detection_images
+
+    source = tmp_path / "sideways.pdf"
+    with fitz.open() as pdf:
+        page = pdf.new_page(width=100, height=160)
+        page.draw_rect((10, 20, 30, 50), color=None, fill=(0, 0, 0))
+        pdf.save(source)
+    word = IndexedWord((10, 20, 30, 50), "Heading", 0, 0, 0)
+    upright, = orient_layout_pages([PageText(0, 100, 160, (word,), True, 90)])
+    assert (upright.width, upright.height) == (160, 100)
+    assert upright.words[0].rect == (110, 10, 140, 30)
+    image_data, = render_table_detection_images(source, [upright], dpi=72)
+    with Image.open(BytesIO(image_data)) as image:
+        assert image.size == (160, 100)
+        assert image.getpixel((120, 20)) < 20
+        assert image.getpixel((20, 35)) > 230
 
 
 @pytest.mark.parametrize("rect", [
@@ -23,6 +43,51 @@ def test_color_filter_rejects_invalid_or_off_page_rectangles(rect):
 def test_color_filter_clips_partially_visible_word():
     with Image.new("RGB", (100, 100), "blue") as image:
         assert _contains_colored_ink(image, (90, 90, 120, 120), 1)
+
+
+def test_color_filter_retains_dark_text_with_color_fringes():
+    with Image.new("RGB", (100, 40), (231, 249, 245)) as image:
+        draw = ImageDraw.Draw(image)
+        for x in range(12, 68, 8):
+            draw.rectangle((x, 10, x + 4, 26), fill=(44, 121, 142))
+            draw.rectangle((x, 10, x + 3, 26), fill=(22, 40, 41))
+        assert not _contains_colored_ink(image, (10, 8, 70, 28), 1)
+
+
+def test_color_filter_does_not_destroy_dense_tinted_page(tmp_path):
+    from zipfile import ZipFile
+    from redos_pdf_combiner.layout_ocr import source_to_layout_ocr_docx
+
+    source, output = tmp_path / "scan.pdf", tmp_path / "result.docx"
+    words = tuple(
+        IndexedWord((15 + 36 * col, 20 + 24 * row, 44 + 36 * col, 31 + 24 * row),
+                    "Scan%d%d" % (row, col), 0, row, col)
+        for row in range(4) for col in range(4)
+    )
+    with fitz.open() as pdf:
+        page = pdf.new_page(width=180, height=130)
+        for word in words:
+            page.draw_rect(word.rect, color=None, fill=(0.09, 0.32, 0.55))
+        pdf.save(source)
+    index = [PageText(0, 180, 130, words, True)]
+    assert exclude_colored_ink_words(source, index) == index
+    source_to_layout_ocr_docx(source, output, text_index=index, language="eng", detect_tables=False)
+    with ZipFile(output) as archive:
+        xml = archive.read("word/document.xml").decode("utf-8")
+    assert all(word.text in xml for word in words)
+
+
+def test_color_filter_removes_isolated_stamp_but_leaves_native_text(tmp_path):
+    source = tmp_path / "mixed.pdf"
+    with fitz.open() as pdf:
+        page = pdf.new_page(width=160, height=140)
+        page.draw_rect((10, 10, 50, 24), fill=(0.1, 0.1, 0.7), color=None)
+        page.draw_rect((10, 40, 50, 54), fill=(0.1, 0.1, 0.1), color=None)
+        pdf.save(source)
+    stamp = IndexedWord((10, 10, 50, 24), "Stamp", 0, 0, 0)
+    text = IndexedWord((10, 40, 50, 54), "Text", 1, 0, 0)
+    assert exclude_colored_ink_words(source, [PageText(0, 160, 140, (stamp, text), True)])[0].words == (text,)
+    assert exclude_colored_ink_words(source, [PageText(0, 160, 140, (stamp, text), False)])[0].words == (stamp, text)
 
 
 @pytest.mark.parametrize("rotation", [0, 90, 270])

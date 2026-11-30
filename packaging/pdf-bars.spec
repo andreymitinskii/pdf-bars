@@ -1,5 +1,5 @@
 Name:           pdf-bars
-Version:        1.7.2
+Version:        1.7.3
 Release:        1
 Summary:        pdf bars utility toolkit for RED OS
 License:        AGPL-3.0-or-later
@@ -100,6 +100,10 @@ fi
 %{_datadir}/icons/hicolor/*/apps/pdf-bars.png
 
 %changelog
+* Mon Nov 30 2026 pdf bars contributors - 1.7.3-1
+- Correct sideways scans and reuse rendered OCR rasters.
+- Improve editable DOCX grid detection and preserve text in tinted scans.
+
 * Thu Nov 19 2026 pdf bars contributors - 1.7.2-1
 - Use native GTK file dialogs and publish copied regions as images.
 - Isolate public signatures and desktop shortcuts from the corporate edition.

@@ -3,6 +3,7 @@ from pathlib import Path
 from zipfile import ZipFile
 import threading
 import time
+from xml.etree import ElementTree
 
 import fitz
 import pytest
@@ -11,6 +12,7 @@ from PIL import Image, ImageDraw
 import redos_pdf_combiner.ocr as ocr_module
 
 from redos_pdf_combiner.clipboard import decode_clipboard_payload, encode_clipboard_payload
+from redos_pdf_combiner.layout_ocr import source_to_layout_ocr_docx
 from redos_pdf_combiner.ocr import (
     IndexedWord,
     PageText,
@@ -116,13 +118,14 @@ def test_prepared_ocr_preserves_physical_page_size(tmp_path, monkeypatch):
     monkeypatch.setattr(ocr_module, "_needs_ocr_preparation", lambda *args: True)
     monkeypatch.setattr(ocr_module, "enhance_ocr_image", lambda image, angle: (image.copy(), angle))
     def recognize(page, **kwargs):
-        calls.append((tuple(page.rect), kwargs["dpi"]))
+        raster = kwargs["rendered_pixmap"]
+        calls.append((tuple(page.rect), kwargs["dpi"], raster.width, raster.height))
         return [(10, 20, 100, 40, "Recognized", 0, 0, 0)]
     monkeypatch.setattr(ocr_module, "_locked_page_ocr_words", recognize)
     with fitz.open() as pdf:
         page = pdf.new_page(width=200, height=300)
         words = ocr_module._ocr_page_words(page, language="rus", dpi=350, tessdata=tmp_path, enhance=True)
-    assert calls == [((0.0, 0.0, 200.0, 300.0), 350)] * 2
+    assert calls == [((0.0, 0.0, 200.0, 300.0), 350, 973, 1459)] * 2
     assert words[0][:4] == (10, 20, 100, 40)
 
 
@@ -362,6 +365,70 @@ def test_real_ocr_reads_upright_content_on_rotated_scan(tmp_path):
     assert word.rect[2] > word.rect[0]
 
 
+@pytest.mark.parametrize("correction", [90, 270])
+def test_real_ocr_corrects_sideways_scan_without_pdf_rotation_flag(tmp_path, correction):
+    source = tmp_path / "sideways.pdf"
+    with fitz.open() as original:
+        page = original.new_page(width=480, height=350)
+        for y in range(40, 310, 28):
+            page.insert_text((22, y), "This document and the report are for your review.", fontsize=14)
+        pixmap = page.get_pixmap(matrix=fitz.Matrix(2, 2))
+    with fitz.open() as pdf:
+        page = pdf.new_page(width=350, height=480)
+        page.insert_image(page.rect, pixmap=pixmap, rotate=correction)
+        pdf.save(source)
+    original_bytes = source.read_bytes()
+    text_page = build_text_index(source, force_ocr=True, language="eng", dpi=200, enhance=False)[0]
+    assert text_page.scan_rotation == correction
+    assert (text_page.width, text_page.height) == (350, 480)
+    hits = search_text_index([text_page], "document and the report")
+    assert hits and all(hit.rect[3] - hit.rect[1] > hit.rect[2] - hit.rect[0] for hit in hits)
+    assert all(0 <= hit.rect[0] < hit.rect[2] <= 350 and 0 <= hit.rect[1] < hit.rect[3] <= 480 for hit in hits)
+    with fitz.open(source) as pdf:
+        assert pdf[0].rotation == 0
+    output = tmp_path / "upright.docx"
+    source_to_layout_ocr_docx(source, output, text_index=[text_page], language="eng", detect_tables=False)
+    ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+    with ZipFile(output) as docx:
+        layout = ElementTree.fromstring(docx.read("word/document.xml"))
+    assert "document and the report" in " ".join(node.text or "" for node in layout.findall(".//w:t", ns))
+    size = layout.find(".//w:pgSz", ns)
+    assert size is not None
+    assert (size.get(f"{{{ns['w']}}}w"), size.get(f"{{{ns['w']}}}h")) == ("9600", "7000")
+    assert source.read_bytes() == original_bytes
+
+
+@pytest.mark.parametrize("rules,covered,passes", [(False, True, 1), (True, True, 2), (False, False, 2)])
+def test_adaptive_ocr_keeps_two_passes_for_rules_or_incomplete_text(tmp_path, monkeypatch, rules, covered, passes):
+    calls = []
+    monkeypatch.setattr(ocr_module, "estimate_skew_angle", lambda _image: 0.75)
+    monkeypatch.setattr(ocr_module, "_has_ocr_rules", lambda _image, **_kwargs: rules)
+    monkeypatch.setattr(ocr_module, "_prepared_text_covers_ink", lambda *_args: covered)
+    def recognize(_page, **_kwargs):
+        calls.append(1)
+        return [(10, 20, 120, 40, "Document", 0, 0, 0)]
+    monkeypatch.setattr(ocr_module, "_locked_page_ocr_words", recognize)
+    with fitz.open() as pdf:
+        page = pdf.new_page(width=200, height=300)
+        words = ocr_module._ocr_page_words(page, language="eng", dpi=220, tessdata=tmp_path, enhance=True, quality="adaptive")
+    assert words[0][4] == "Document"
+    assert len(calls) == passes
+
+
+def test_adaptive_ocr_rejects_missing_line_even_when_word_count_is_high():
+    with Image.new("L", (400, 300), 255) as image, fitz.open() as pdf:
+        draw = ImageDraw.Draw(image)
+        rect = pdf.new_page(width=400, height=300).rect
+        words = []
+        for row in range(8):
+            for col in range(10):
+                x, y = 20 + col * 35, 15 + row * 28
+                draw.rectangle((x, y, x+22, y+9), fill=0)
+                words.append((x, y, x+22, y+9, "sample", 0, row, col))
+        assert ocr_module._prepared_text_covers_ink(image, rect, words, "eng")
+        assert not ocr_module._prepared_text_covers_ink(image, rect, words[:-10], "eng")
+
+
 def test_embedded_ocr_engine_is_never_entered_from_two_threads():
     state = {"active": 0, "maximum": 0}
     state_lock = threading.Lock()
@@ -408,15 +475,17 @@ def test_rotated_ocr_reuses_supplied_raster(monkeypatch):
         def get_pixmap(self, **kwargs):
             raise AssertionError("The page must not be rasterized twice")
 
-    recognize = ocr_module._locked_page_ocr_words
     calls = []
 
-    def upright(page, **kwargs):
-        calls.append(page.rotation)
-        return [(0, 0, 30, 10, "Document", 0, 0, 0)]
+    def upright(raster, **kwargs):
+        calls.append(raster)
+        with fitz.open() as pdf:
+            pdf.new_page(width=50, height=100).insert_text((5, 20), "Document", fontsize=8)
+            return pdf.tobytes()
 
-    monkeypatch.setattr(ocr_module, "_locked_page_ocr_words", upright)
-    words = recognize(RotatedPage(), language="eng", dpi=350,
-                      tessdata=Path("models"), rendered_pixmap=pixmap)
+    monkeypatch.setattr(ocr_module, "ocr_pixmap_to_pdf", upright)
+    words = ocr_module._locked_page_ocr_words(RotatedPage(), language="eng", dpi=350,
+                                             tessdata=Path("models"), rendered_pixmap=pixmap)
     assert words[0][4] == "Document"
-    assert calls == [0]
+    assert words[0][0] == 10
+    assert calls == [pixmap]
